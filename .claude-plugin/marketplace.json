@@ -25,7 +25,7 @@
         {
             "name": "multica",
             "source": "./plugins/multica",
-            "description": "Drive a Multica cloud workspace \u2014 read issues and comments, dispatch work to agents safely, push agent instructions, and diagnose failed runs."
+            "description": "Drive a Multica workspace, cloud or self-hosted \u2014 read issues and comments, dispatch work to agents safely, push agent instructions, and diagnose failed runs."
         },
         {
             "name": "code",

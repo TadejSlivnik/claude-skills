@@ -1,6 +1,6 @@
 ---
 name: multica
-description: Read and drive a Multica cloud workspace — get issues and comments, create tasks with the right project/labels, dispatch work to agents, push agent instructions and project/workspace context, cancel duplicate runs, and diagnose a stalled pipeline. Use when the user invokes /multica, pastes a multica.ai issue URL, names an issue key like WEBS-41, or says "create a task/issue in multica", "add a label to that task", "check that task", "why did this stall", "hand it to the Reviewer", "update the agent instructions", "is the runtime up".
+description: Read and drive a Multica workspace, cloud or self-hosted — get issues and comments, create tasks with the right project/labels, make one task wait for another, dispatch work to agents, push agent instructions and project/workspace context, cancel duplicate runs, and diagnose a stalled pipeline. Use when the user invokes /multica, pastes a multica.ai issue URL, names an issue key like WEBS-41, or says "create a task/issue in multica", "add a label to that task", "make this wait for that one", "check that task", "why did this stall", "hand it to the Reviewer", "update the agent instructions", "is the runtime up".
 ---
 
 # Multica
@@ -45,8 +45,7 @@ Outside the skill dir on purpose — the skill dir syncs to git.
   coexist as separate profiles and `--profile` picks between them — which is what
   makes a cutover survivable. Issue URLs are parsed by regex, so a self-hosted URL
   resolves the same as a cloud one.
-- **agents_dir**: where `_conventions.md` and `<agent>.md` live. Only `agents push`
-  uses it.
+- **agents_dir**: where `<agent>.md` lives. Only `agents push` uses it.
 - Fallback when no config exists: `MULTICA_TOKEN` (+ `MULTICA_WORKSPACE_ID`,
   `MULTICA_API_BASE`).
 - `python3 scripts/multica.py profiles` lists what is configured.
@@ -63,15 +62,19 @@ with `0600`, confirm the path back.
 
 ## The dispatch model — read this before assigning anything
 
-**Nothing fires when an issue changes status.** There are exactly four triggers:
+**Nothing fires when an issue changes status.** There are exactly five triggers:
 
 1. **Assigning an issue to an agent** — but only when the assignee *actually changes*,
-   and never from `backlog`.
+   never from `backlog`, and never while the issue has open blockers (see *Waiting for
+   other issues*). Moving a waiting issue out of `backlog` starts nothing either.
 2. **Mentioning it** as `[@Name](mention://agent/<uuid>)`. A bare `@Name` is plain text
    and wakes nobody.
 3. **A comment by anyone else on an issue already assigned to that agent.** No mention
    needed. This one is undocumented and is the easiest way to double-dispatch.
 4. Direct chat, and autopilots (schedule or webhook only).
+5. **Its last open blocker closing** (`done` or `cancelled`, or removed) — the agent
+   assignee starts by itself, unless the issue is in `backlog`. Mentions and comments
+   still start runs while an issue waits; nothing else does.
 
 So the safe handoff is: **say everything first, then assign, then stop.** Never assign
 and then add a follow-up comment — that comment is a second, independent run doing the
@@ -87,6 +90,9 @@ python3 scripts/multica.py issue dispatch WEBS-41 --to Planner --comment-file /t
   fires nothing and stalls the work invisibly. Post a comment instead — for an agent
   that already holds the issue, the comment *is* the trigger.
 - Issue in `backlog` → **refuses**, because assignment never triggers from there.
+- Issue with open blockers → **refuses**, because the assignment starts nothing until
+  they close. `--force` assigns it anyway, to start by itself later; the refusal names
+  the manual blockers to remove instead.
 - Posts the comment before assigning, then re-reads to confirm the assignee changed.
 
 `--force` overrides either guard; `--dry-run` prints the plan.
@@ -98,7 +104,8 @@ python3 scripts/multica.py issue get WEBS-41 [--comments 10] [--json]
 ```
 
 Accepts an issue key, a multica.ai URL, or a raw UUID. Prints the issue plus its most
-recent comments.
+recent comments, and what it **waits on**: its open blockers, marked `stage` or
+`manual`, with a `WAITING` flag when any remain.
 
 **Always read the comments.** Scope changes, gate decisions and the `## Pipeline`
 routing plan all live there, and the latest comment overrides the description on
@@ -129,7 +136,8 @@ python3 scripts/multica.py labels          # names + what each one actually does
 python3 scripts/multica.py project list    # the projects that exist
 ```
 
-Then present the full draft — title, project, labels, assignee, parent/stage — and ask.
+Then present the full draft — title, project, labels, assignee, parent/stage, and
+**waits for** (other issues that must finish first, or none) — and ask.
 Offer a recommendation per field, never a silent default.
 **The assignee has exactly two options: unassigned, or `Lead`.** Lead is the squad lead
 and routes the issue to every other agent itself, so never offer Planner, Builder or any
@@ -154,7 +162,7 @@ production release.
 python3 scripts/multica.py issue create --title "..." --project mydash \
   --label needs-design --label skip-dev-approval \
   [--priority high] [--due 2026-10-20] [--parent WEBS-11] [--stage 3] \
-  [--description-file /tmp/body.md] [--assign Lead]
+  [--blocked-by WEBS-40 ...] [--description-file /tmp/body.md] [--assign Lead]
 ```
 
 `--label` repeats or takes a comma-separated list, and every name is resolved **before**
@@ -182,6 +190,32 @@ python3 scripts/multica.py issue label WEBS-41 --add needs-design --remove skip-
 Neither call wakes an agent — labels are not a trigger. That cuts both ways: adding
 `needs-design` to an issue an agent is already working does **not** make it re-read the
 gate. Comment to wake it.
+
+### Waiting for other issues
+
+When work has to happen in order, make the later issue **wait** for the earlier one
+instead of saying so in its description: an agent that reads "do this after WEBS-40"
+starts anyway, a blocked issue cannot. `--blocked-by` on create (repeatable, keys resolved
+before anything is written, so the issue waits from its first moment), or on an existing
+issue:
+
+```bash
+python3 scripts/multica.py issue block WEBS-41 --on WEBS-40 --on WEBS-39
+python3 scripts/multica.py issue block WEBS-41 --remove WEBS-39
+```
+
+- While any blocker is open, assigning the issue or moving it out of `backlog` starts no
+  run. When the last one is `done` or `cancelled`, an agent assignee **starts by itself**,
+  unless the issue is in `backlog`. So to queue work, create it in `todo`, blocked and
+  assigned: it runs the moment its turn comes.
+- `cancelled` counts as finished: cancelling a blocker releases everything waiting on it.
+- A mention or a comment still starts a run on a waiting issue — that is how to override.
+- Removing the last open blocker of an agent-assigned issue outside `backlog` starts a run
+  right away; `block` says so when it happens.
+- **Stage blockers** are automatic: a sub-issue waits on every unfinished sub-issue of its
+  parent in an earlier stage. They show as `stage` and cannot be removed; change the stage.
+- A blocker cannot create a cycle, and an issue cannot wait on its own parent or children.
+- Blockers need a v0.13.0+ server; both commands check `/config` first.
 
 ### Designs go on the issue, never as an artifact link
 
@@ -250,7 +284,7 @@ Keep them in files instead, beside `agents_dir`:
 
 ```
 multica/
-  agents/            _conventions.md, <agent>.md      -> tier 4
+  agents/            <agent>.md                       -> tier 4
   context/
     workspace.md                                      -> tier 1
     projects/<project title>.md                       -> tier 2
@@ -323,12 +357,23 @@ points. These were established by probing a live workspace:
   modelled. An issue carries **three** fields: `status`, `status_category` and
   `status_name`. Branch on **`status_category`** — it is the one of the seven, and it
   survives the user renaming a custom status.
-- **Sub-issue stages** drive the platform's own loop: when every sub-issue in the
-  earliest unfinished stage reaches `done`, Multica posts a system comment mentioning
-  the *parent's assignee*, which wakes it. Stage is settable at creation and updatable
-  later (`PUT /issues/{id} {"stage": N}`), and several sub-issues may share a stage.
-  Completions get **batched** — reconcile real state on waking rather than trusting the
-  notification.
+- **Sub-issue stages** drive the platform's own loop: when every sub-issue in a stage
+  is `done` or `cancelled` **and the next stage still has sub-issues in `backlog`**,
+  Multica posts a system comment mentioning the *parent's assignee*, which wakes it; it
+  wakes it once more when every sub-issue is closed. Next-stage sub-issues already in
+  `todo` start by themselves and the parent's assignee is **not** woken in between — so
+  keep future stages in `backlog` if someone has work to do between them. Stage is
+  settable at creation and updatable later (`PUT /issues/{id} {"stage": N}`), and
+  several sub-issues may share a stage. Completions get **batched** — reconcile real
+  state on waking rather than trusting the notification.
+- **Blockers** (v0.13.0+): `blocked_by: [uuid]` in the create body or
+  `PUT /issues/{id}`, and `remove_blocked_by: [uuid]` on the PUT; ids only, not keys.
+  Reads return `blocked_by` (each `{id, identifier, title, status, via: manual|stage,
+  closed}` — closed ones are listed too), `blocked_count` (open only) and `blocking`.
+  `GET /issues?blocked=true` lists waiting issues. A cycle or a parent/child blocker is
+  rejected.
+- **`GET /config`** reports `server_version` and capability flags such as
+  `issue_blockers_supported`; `status` prints the version.
 - Runs are reachable only per agent (`GET /agents/{id}/tasks`). There is no `/tasks` or
   `/runs` collection.
 - **The issue create body is strictly validated** — an unknown field is a `400 invalid

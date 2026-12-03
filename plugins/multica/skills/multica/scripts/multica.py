@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multica cloud: read issues, dispatch agents, push instructions, diagnose runs.
+"""Multica: read issues, dispatch agents, push instructions, diagnose runs.
 
 Usage:
   multica.py issue get <KEY|url|id> [profile] [--comments N] [--json]
@@ -8,9 +8,11 @@ Usage:
                             [--profile p] [--force] [--dry-run]
   multica.py issue create --title "..." [--project name|id] [--label name ...]
                           [--priority none|low|medium|high|urgent] [--due DATE]
-                          [--parent KEY] [--stage N] [--description-file path]
-                          [--status todo] [--assign <AgentName>] [--profile p]
+                          [--parent KEY] [--stage N] [--blocked-by KEY ...]
+                          [--description-file path] [--status todo]
+                          [--assign <AgentName>] [--profile p]
   multica.py issue label <KEY|url|id> [--add name ...] [--remove name ...]
+  multica.py issue block <KEY|url|id> [--on KEY ...] [--remove KEY ...]
   multica.py labels [--json] [--profile p]
   multica.py agents list [--profile p]
   multica.py agents push [Name ...] [--profile p] [--dry-run]
@@ -31,7 +33,7 @@ $MULTICA_PROFILES). See SKILL.md for format. Falls back to MULTICA_TOKEN
 (+ MULTICA_WORKSPACE_ID, MULTICA_API_BASE) when no config file is present.
 
 Instruction text lives in files, never only on the server. agents_dir holds
-_conventions.md and <agent>.md. Beside it, context/workspace.md is the workspace
+<agent>.md. Beside it, context/workspace.md is the workspace
 context and context/projects/<title>.md is each project description — both
 injected by the platform into every agent brief. Override with "context_dir".
 Always `pull` before the first `push`: it seeds the files from the live values.
@@ -257,6 +259,36 @@ def comments_of(issue_id, prof):
     return d if isinstance(d, list) else d.get("comments", d.get("data", []))
 
 
+# ---- blockers --------------------------------------------------------------
+
+def require_blockers(prof):
+    """Blockers need a v0.13.0+ server; an older one would reject the field."""
+    cfg = http("/config", prof, missing_ok=True) or {}
+    if not cfg.get("issue_blockers_supported"):
+        sys.exit("ERROR: this server does not support issue blockers "
+                 f"(server_version={cfg.get('server_version', '?')}; needs v0.13.0+)")
+
+
+def open_blockers(issue):
+    """Blockers still unfinished. `blocked_by` also lists closed ones, flagged closed."""
+    return [b for b in (issue.get("blocked_by") or []) if not b.get("closed")]
+
+
+def fmt_blockers(items):
+    """PROJ-1 (stage, done), PROJ-2 (manual, open: todo)."""
+    out = []
+    for b in items or []:
+        state = b.get("status") if b.get("closed") else f"open: {b.get('status')}"
+        via = b.get("via")
+        out.append(f"{b.get('identifier')} ({via + ', ' if via else ''}{state})")
+    return ", ".join(out) or "-"
+
+
+def resolve_issue_ids(refs, prof):
+    """Resolve every key before anything is written, so a typo creates nothing."""
+    return [resolve_issue(r, prof)["id"] for r in refs]
+
+
 # ---- issue commands --------------------------------------------------------
 
 def issue_get(argv):
@@ -280,6 +312,16 @@ def issue_get(argv):
           + (f"   due {issue['due_date']}" if issue.get("due_date") else ""))
     print(f"  parent    {issue.get('parent_issue_id')}")
     print(f"  stage     {issue.get('stage')}")
+    # An issue with open blockers starts no run on assignment or status change.
+    waiting = open_blockers(issue)
+    closed = len(issue.get("blocked_by") or []) - len(waiting)
+    print(f"  waits on  {fmt_blockers(waiting)}"
+          + (f"  (+{closed} closed)" if closed else "")
+          + ("   << WAITING: no run starts until these close" if waiting else ""))
+    if issue.get("blocking"):
+        print(f"  blocking  {fmt_blockers(issue['blocking'])}")
+    if issue.get("duplicate_of"):
+        print(f"  duplicate of {issue['duplicate_of'].get('identifier')}")
     print(f"  project   {issue.get('project_id')}")
     print(f"\n--- description ---\n{issue.get('description') or '(none)'}")
     print(f"\n--- comments: {len(cs)} total, showing last {min(n, len(cs))} ---")
@@ -346,6 +388,25 @@ def issue_dispatch(argv):
             )
         print("WARNING (--force): dispatching from backlog; no run will fire.", file=sys.stderr)
 
+    # Guard 3 — an issue with open blockers starts no run on assignment either.
+    waiting = open_blockers(issue)
+    if waiting:
+        manual = [b for b in waiting if b.get("via") != "stage"]
+        msg = (
+            f"{issue['identifier']} waits on {fmt_blockers(waiting)}.\n"
+            "Assigning it starts no run now; the assignee starts by itself once every\n"
+            "blocker is done or cancelled. --force assigns it anyway on those terms."
+        )
+        if manual:
+            msg += ("\nTo start it sooner, remove the manual blockers:\n"
+                    f"  multica.py issue block {issue['identifier']} "
+                    + " ".join(f"--remove {b.get('identifier')}" for b in manual))
+        if len(manual) < len(waiting):
+            msg += "\nStage blockers clear only when the earlier stages close."
+        if not flags.get("force"):
+            sys.exit("REFUSED: " + msg)
+        print("WARNING (--force): " + msg, file=sys.stderr)
+
     if flags.get("dry-run"):
         print(f"DRY RUN\n  1. {'POST comment' if note else '(no comment)'}"
               f"\n  2. PUT assignee -> {agent['name']} ({agent['id']})")
@@ -362,7 +423,10 @@ def issue_dispatch(argv):
 
     after = http(f"/issues/{issue['id']}", prof)
     after = after.get("issue", after)
-    if after.get("assignee_id") == agent["id"]:
+    if after.get("assignee_id") == agent["id"] and open_blockers(after):
+        print(f"assigned {issue['identifier']} -> {agent['name']}; no run yet — it starts "
+              f"when {fmt_blockers(open_blockers(after))} close")
+    elif after.get("assignee_id") == agent["id"]:
         print(f"dispatched {issue['identifier']} -> {agent['name']}")
     else:
         print(f"WARNING: assignee did not change on {issue['identifier']} — no run fired.",
@@ -383,17 +447,21 @@ def issue_create(argv):
     wrong gate config by the time the label arrives.
     """
     pos, flags = parse_flags(argv, {"title", "project", "label", "priority", "due", "parent", "stage",
-                                    "description", "description-file", "status", "assign",
-                                    "profile"})
+                                    "blocked-by", "description", "description-file", "status",
+                                    "assign", "profile"})
     if not flags.get("title"):
         sys.exit('usage: issue create --title "..." [--project x] [--label l ...] '
                  "[--priority p] [--due YYYY-MM-DD] [--parent KEY] [--stage N] "
-                 "[--assign Agent]")
+                 "[--blocked-by KEY ...] [--assign Agent]")
     prof = resolve_profile(flags.get("profile"))
 
     # Resolve every reference before writing anything: a typo'd label should not
     # leave a half-configured issue behind.
     label_ids = [resolve_label(n, prof) for n in flag_list(flags, "label")]
+    blocker_refs = flag_list(flags, "blocked-by")
+    if blocker_refs:
+        require_blockers(prof)
+    blocker_ids = resolve_issue_ids(blocker_refs, prof)
     priority = (flags.get("priority") or "").lower() or None
     if priority and priority not in PRIORITIES:
         sys.exit(f"ERROR: priority '{priority}' is not one of {', '.join(PRIORITIES)}")
@@ -408,6 +476,10 @@ def issue_create(argv):
         body["parent_id"] = resolve_issue(flags["parent"], prof)["id"]
     if flags.get("stage"):
         body["stage"] = int(flags["stage"])
+    if blocker_ids:
+        # In the create body, so the issue waits from its first moment — before any
+        # status change or assignment below could start a run.
+        body["blocked_by"] = blocker_ids
     created = http("/issues", prof, body)
     created = created.get("issue", created)
     iid = created["id"]
@@ -439,13 +511,21 @@ def issue_create(argv):
         agent = resolve_agent(flags["assign"], prof)
         http(f"/issues/{iid}", prof,
              {"assignee_type": "agent", "assignee_id": agent["id"]}, method="PUT")
-        print(f"  dispatched -> {agent['name']}")
+        print(f"  {'assigned' if blocker_ids else 'dispatched'} -> {agent['name']}")
 
-    if label_ids or patch:
+    if label_ids or patch or blocker_ids:
         back = http(f"/issues/{iid}", prof)
         back = back.get("issue", back)
         print(f"  verified: labels={[l['name'] for l in (back.get('labels') or [])]} "
               f"priority={back.get('priority')} due={back.get('due_date')}")
+        if blocker_ids:
+            got = {b.get("id") for b in (back.get("blocked_by") or [])}
+            missing = [r for r, i in zip(blocker_refs, blocker_ids) if i not in got]
+            if missing:
+                print(f"  WARNING: blockers did not store: {', '.join(missing)}", file=sys.stderr)
+            print(f"  waits on: {fmt_blockers(back.get('blocked_by'))}")
+            if flags.get("assign") and open_blockers(back):
+                print("  no run yet — the assignee starts by itself when those close")
 
 
 def issue_label(argv):
@@ -470,6 +550,45 @@ def issue_label(argv):
     back = back.get("issue", back)
     print(f"{issue['identifier']} labels: "
           f"{', '.join(l['name'] for l in (back.get('labels') or [])) or '(none)'}")
+
+
+def issue_block(argv):
+    """Add or remove what an issue waits on. Removing the last open one can start a run."""
+    pos, flags = parse_flags(argv, {"on", "remove", "profile"})
+    if not pos:
+        sys.exit("usage: issue block <KEY> [--on KEY ...] [--remove KEY ...]")
+    prof = resolve_profile(flags.get("profile"))
+    add_refs, rm_refs = flag_list(flags, "on"), flag_list(flags, "remove")
+    if not add_refs and not rm_refs:
+        sys.exit("nothing to do: pass --on and/or --remove")
+    require_blockers(prof)
+    issue = resolve_issue(pos[0], prof)
+    body = {}
+    if add_refs:
+        body["blocked_by"] = resolve_issue_ids(add_refs, prof)
+    if rm_refs:
+        # Stage blockers follow the stage number and cannot be removed one by one.
+        stage_ids = {b.get("id") for b in (issue.get("blocked_by") or [])
+                     if b.get("via") == "stage"}
+        rm_ids = resolve_issue_ids(rm_refs, prof)
+        for ref, i in zip(rm_refs, rm_ids):
+            if i in stage_ids:
+                sys.exit(f"ERROR: {ref} is a stage blocker of {issue['identifier']}; it "
+                         "follows the stage number and cannot be removed. Change the stage.")
+        body["remove_blocked_by"] = rm_ids
+    was_waiting = bool(open_blockers(issue))
+    http(f"/issues/{issue['id']}", prof, body, method="PUT")
+    back = http(f"/issues/{issue['id']}", prof)
+    back = back.get("issue", back)
+    print(f"{issue['identifier']} waits on: {fmt_blockers(back.get('blocked_by'))}")
+    got = {b.get("id") for b in (back.get("blocked_by") or [])}
+    missing = [r for r, i in zip(add_refs, body.get("blocked_by", [])) if i not in got]
+    if missing:
+        print(f"WARNING: blockers did not store: {', '.join(missing)}", file=sys.stderr)
+    if (was_waiting and not open_blockers(back) and back.get("assignee_type") == "agent"
+            and status_category(back) != "backlog"):
+        print("NOTE: nothing left to wait on — its agent assignee starts a run now.",
+              file=sys.stderr)
 
 
 def all_labels(prof):
@@ -520,7 +639,7 @@ def agents_dir(prof):
     d = prof.get("agents_dir")
     if not d:
         sys.exit("ERROR: this profile has no 'agents_dir'. Add it to "
-                 f"{config_path()} — the directory holding _conventions.md and <agent>.md")
+                 f"{config_path()} — the directory holding <agent>.md")
     d = os.path.expanduser(d)
     if not os.path.isdir(d):
         sys.exit(f"ERROR: agents_dir does not exist: {d}")
@@ -885,7 +1004,8 @@ def status(argv):
     hours = int(flags.get("hours", 24))
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
 
-    print(f"INSTANCE  {api_base(prof)}")
+    cfg = http("/config", prof, missing_ok=True) or {}
+    print(f"INSTANCE  {api_base(prof)}  server {cfg.get('server_version', '?')}")
     d = http("/runtimes", prof)
     rts = d if isinstance(d, list) else d.get("runtimes", [])
     print("\nRUNTIMES")
@@ -939,11 +1059,11 @@ def main():
     group, rest = argv[0], argv[1:]
     if group == "issue":
         if not rest:
-            sys.exit("usage: issue (get|comment|dispatch|create|label) ...")
+            sys.exit("usage: issue (get|comment|dispatch|create|label|block) ...")
         sub, rest = rest[0], rest[1:]
         return {"get": issue_get, "comment": issue_comment,
                 "dispatch": issue_dispatch, "create": issue_create,
-                "label": issue_label}.get(
+                "label": issue_label, "block": issue_block}.get(
                     sub, lambda a: sys.exit(f"unknown: issue {sub}"))(rest)
     if group == "agents":
         if not rest:
