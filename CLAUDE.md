@@ -11,6 +11,7 @@ Consumers install it with `/plugin marketplace add TadejSlivnik/claude-skills`, 
 ## Layout
 
 - `.claude-plugin/marketplace.json` — the marketplace manifest at the repo root (marketplace `name` is `ts-skills`). It lists every plugin in the `plugins[]` array. Each entry's `source` is a relative path to the plugin's directory, e.g. `"./plugins/planning"` (bare `"."` fails schema validation). An entry may set `"defaultEnabled": false` to ship a plugin that stays off until the user opts in.
+- `scripts/link-codex-skills.py` — links each skill of each enabled plugin into `~/.codex/skills`, so Codex loads the same skills. Run it again after a skill is added, renamed or removed; an edit to an existing skill needs no re-run.
 - `global/AGENTS.md` — not a plugin: the user's global instructions for every coding agent (how to write for them, after ASD-STE100). `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` are symlinks to it, so an edit here changes every new session of both tools.
 - `plugins/<plugin-name>/` — one directory per plugin. Each contains:
   - `.claude-plugin/plugin.json` — that plugin's manifest (`name` matching the directory, `description`, `author`, `homepage`, `repository`, `license`).
