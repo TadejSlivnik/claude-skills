@@ -11,6 +11,7 @@ Consumers install it with `/plugin marketplace add TadejSlivnik/claude-skills`, 
 ## Layout
 
 - `.claude-plugin/marketplace.json` — the marketplace manifest at the repo root (marketplace `name` is `ts-skills`). It lists every plugin in the `plugins[]` array. Each entry's `source` is a relative path to the plugin's directory, e.g. `"./plugins/planning"` (bare `"."` fails schema validation). An entry may set `"defaultEnabled": false` to ship a plugin that stays off until the user opts in.
+- `global/AGENTS.md` — not a plugin: the user's global instructions for every coding agent (how to write for them, after ASD-STE100). `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` are symlinks to it, so an edit here changes every new session of both tools.
 - `plugins/<plugin-name>/` — one directory per plugin. Each contains:
   - `.claude-plugin/plugin.json` — that plugin's manifest (`name` matching the directory, `description`, `author`, `homepage`, `repository`, `license`).
   - `skills/<skill-name>/SKILL.md` — one directory per skill. Each `SKILL.md` is YAML-frontmatter (`name`, `description`) markdown. The `description` is the trigger contract — Claude Code uses it to decide when to invoke the skill, so it must state *what the skill does* and *when to use it* (typically ending in "Use when...").
